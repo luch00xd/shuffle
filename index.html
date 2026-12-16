@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fresh Shuffle</title>
+<style>
+:root{--bg:#f3f1fb;--ink:#1d1640;--card:#fff;--hot:#5b3df5;--on:#fff;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#17122e;--ink:#eeebff;--card:#241d47;--hot:#c6f36b;--on:#17122e;color-scheme:dark}}
+body{margin:0 auto;max-width:28rem;padding:24px;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,sans-serif}
+h1{font-size:2.6rem;line-height:1;margin:16px 0 24px}
+select,input,button{box-sizing:border-box;width:100%;font:inherit;padding:14px;margin:6px 0;border-radius:12px;border:2px solid var(--hot);background:var(--card);color:var(--ink)}
+button{background:var(--hot);color:var(--on);font-weight:700}
+button.quiet{background:none;color:var(--ink)}
+button:disabled{opacity:.5}
+code{word-break:break-all}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<h1>Fresh Shuffle</h1>
+
+<section id="setup" hidden>
+  <p>In your Spotify developer app, add this exact Redirect URI and save:</p>
+  <p><code id="uri"></code></p>
+  <label>Client ID<input id="cid" autocomplete="off"></label>
+  <button id="login">Log in with Spotify</button>
+</section>
+
+<section id="main" hidden>
+  <label>Play from<select id="source"><option value="liked">Liked Songs</option></select></label>
+  <button id="play">Play fresh songs</button>
+  <button id="reset" class="quiet">Forget play history</button>
+  <button id="logout" class="quiet">Log out</button>
+</section>
+
+<p id="status" role="status"></p>
+
+<script>
+const $ = id => document.getElementById(id);
+const REDIRECT = location.origin + location.pathname;
+const BATCH = 100;
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+const say = t => $('status').textContent = t;
+
+async function token(params) {
+  const r = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST',
+    body: new URLSearchParams({ client_id: load('cid'), ...params })
+  });
+  const d = await r.json();
+  if (!r.ok) throw new Error('Login failed. Log out and log in again.');
+  save('auth', {
+    access: d.access_token,
+    refresh: d.refresh_token || load('auth', {}).refresh,
+    until: Date.now() + (d.expires_in - 60) * 1000
+  });
+}
+
+async function api(path, method = 'GET', body) {
+  if (Date.now() > load('auth').until)
+    await token({ grant_type: 'refresh_token', refresh_token: load('auth').refresh });
+  const r = await fetch('https://api.spotify.com/v1' + path, {
+    method,
+    headers: { Authorization: 'Bearer ' + load('auth').access, 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body)
+  });
+  if (r.status === 429) {
+    const wait = Number(r.headers.get('Retry-After')) || 5;
+    if (wait > 60) throw new Error('Spotify rate limit reached. Try again later.');
+    await new Promise(ok => setTimeout(ok, wait * 1000));
+    return api(path, method, body);
+  }
+  const text = await r.text();
+  if (!r.ok) throw new Error(`Spotify error ${r.status}: ${text.slice(0, 150)}`);
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+async function all(path) {
+  const out = [];
+  for (let offset = 0; ; offset += 50) {
+    const page = await api(`${path}?limit=50&offset=${offset}`);
+    out.push(...page.items);
+    say(`Loading… ${out.length}`);
+    if (!page.next) return out;
+  }
+}
+
+async function login() {
+  const cid = $('cid').value.trim();
+  if (!cid) return say('Paste your Client ID first.');
+  save('cid', cid);
+  const verifier = [...crypto.getRandomValues(new Uint8Array(32))]
+    .map(b => b.toString(16).padStart(2, '0')).join('');
+  save('verifier', verifier);
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  const challenge = btoa(String.fromCharCode(...new Uint8Array(hash)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
+  location.href = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
+    client_id: cid, response_type: 'code', redirect_uri: REDIRECT,
+    code_challenge_method: 'S256', code_challenge: challenge,
+    scope: 'user-library-read playlist-read-private playlist-read-collaborative user-modify-playback-state user-read-playback-state'
+  });
+}
+
+// Count only the songs you actually reached in the last batch
+async function syncHistory() {
+  const last = load('last');
+  if (!last) return;
+  const now = await api('/me/player/currently-playing');
+  const uri = now?.item?.linked_from?.uri || now?.item?.uri;
+  let i = last.uris.indexOf(uri);
+  const ended = i === 0 && !now.is_playing && Date.now() - last.at > 600000;
+  if (i < 0 || ended) i = last.uris.length - 1;
+  save('played', [...new Set([...load('played', []), ...last.uris.slice(0, i + 1)])]);
+  localStorage.removeItem('last');
+}
+
+function shuffle(a) {
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+async function play() {
+  $('play').disabled = true;
+  try {
+    const devices = (await api('/me/player/devices')).devices;
+    const device = devices.find(d => d.is_active) || devices.find(d => d.type === 'Smartphone') || devices[0];
+    if (!device) throw new Error('Open Spotify, play any song for a second, then come back.');
+    await syncHistory();
+
+    const source = $('source').value;
+    const items = await all(source === 'liked' ? '/me/tracks' : `/playlists/${source}/items`);
+    const uris = [...new Set(items.map(x => (x.item?.uri ? x.item : x.track)?.uri)
+      .filter(u => u?.startsWith('spotify:track:')))];
+    if (!uris.length) throw new Error('No playable songs found here.');
+
+    let played = new Set(load('played', []));
+    let batch = shuffle(uris.filter(u => !played.has(u))).slice(0, BATCH);
+    if (!batch.length) { // every song has had a turn: start a new round
+      uris.forEach(u => played.delete(u));
+      save('played', [...played]);
+      batch = shuffle([...uris]).slice(0, BATCH);
+    }
+    const left = uris.filter(u => !played.has(u)).length;
+
+    const q = `device_id=${device.id}`;
+    await api(`/me/player/play?${q}`, 'PUT', { uris: batch });
+    await api(`/me/player/shuffle?state=false&${q}`, 'PUT');
+    save('last', { uris: batch, at: Date.now() });
+    say(`Playing ${batch.length} songs on ${device.name}. ${left} of ${uris.length} were unheard in this round.`);
+  } catch (e) {
+    say(e.message);
+  }
+  $('play').disabled = false;
+}
+
+async function start() {
+  $('uri').textContent = REDIRECT;
+  $('cid').value = load('cid', '');
+  $('login').onclick = login;
+  $('play').onclick = play;
+  $('reset').onclick = () => { localStorage.removeItem('played'); localStorage.removeItem('last'); say('History cleared.'); };
+  $('logout').onclick = () => { localStorage.removeItem('auth'); location.reload(); };
+  try {
+    const code = new URLSearchParams(location.search).get('code');
+    if (code) {
+      history.replaceState(null, '', REDIRECT);
+      await token({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, code_verifier: load('verifier') });
+    }
+    if (!load('auth')) return $('setup').hidden = false;
+    $('main').hidden = false;
+    for (const p of await all('/me/playlists'))
+      if (p) $('source').add(new Option(p.name, p.id));
+    say('');
+  } catch (e) {
+    say(e.message);
+    if (!load('auth')) $('setup').hidden = false;
+  }
+}
+start();
+</script>
+</body>
+</html>
