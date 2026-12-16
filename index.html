@@ -104,19 +104,6 @@ async function login() {
   });
 }
 
-// Count only the songs you actually reached in the last batch
-async function syncHistory() {
-  const last = load('last');
-  if (!last) return;
-  const now = await api('/me/player/currently-playing');
-  const uri = now?.item?.linked_from?.uri || now?.item?.uri;
-  let i = last.uris.indexOf(uri);
-  const ended = i === 0 && !now.is_playing && Date.now() - last.at > 600000;
-  if (i < 0 || ended) i = last.uris.length - 1;
-  save('played', [...new Set([...load('played', []), ...last.uris.slice(0, i + 1)])]);
-  localStorage.removeItem('last');
-}
-
 function shuffle(a) {
   for (let i = a.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -131,7 +118,6 @@ async function play() {
     const devices = (await api('/me/player/devices')).devices;
     const device = devices.find(d => d.is_active) || devices.find(d => d.type === 'Smartphone') || devices[0];
     if (!device) throw new Error('Open Spotify, play any song for a second, then come back.');
-    await syncHistory();
 
     const source = $('source').value;
     const items = await all(source === 'liked' ? '/me/tracks' : `/playlists/${source}/items`);
@@ -146,13 +132,13 @@ async function play() {
       save('played', [...played]);
       batch = shuffle([...uris]).slice(0, BATCH);
     }
-    const left = uris.filter(u => !played.has(u)).length;
+    const left = uris.filter(u => !played.has(u)).length - batch.length;
 
     const q = `device_id=${device.id}`;
     await api(`/me/player/play?${q}`, 'PUT', { uris: batch });
     await api(`/me/player/shuffle?state=false&${q}`, 'PUT');
-    save('last', { uris: batch, at: Date.now() });
-    say(`Playing ${batch.length} songs on ${device.name}. ${left} of ${uris.length} were unheard in this round.`);
+    save('played', [...new Set([...played, ...batch])]);
+    say(`Playing ${batch.length} songs on ${device.name}. This list has ${uris.length} songs, ${Math.max(left, 0)} still waiting. Version 2.`);
   } catch (e) {
     say(e.message);
   }
@@ -164,7 +150,7 @@ async function start() {
   $('cid').value = load('cid', '');
   $('login').onclick = login;
   $('play').onclick = play;
-  $('reset').onclick = () => { localStorage.removeItem('played'); localStorage.removeItem('last'); say('History cleared.'); };
+  $('reset').onclick = () => { localStorage.removeItem('played'); say('History cleared.'); };
   $('logout').onclick = () => { localStorage.removeItem('auth'); location.reload(); };
   try {
     const code = new URLSearchParams(location.search).get('code');
